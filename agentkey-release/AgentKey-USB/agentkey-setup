@@ -1,0 +1,231 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGENTKEY_DIR="$ROOT_DIR/agentkey"
+CODEX_HOME="$AGENTKEY_DIR/home/.codex"
+VAULT="$AGENTKEY_DIR/secrets/secrets.env.age"
+ONBOARD_DIR="$CODEX_HOME/onboarding"
+PROFILE_FILE="$AGENTKEY_DIR/profile.toml"
+SYNC_MANIFEST="$CODEX_HOME/agentkey-sync-manifest.txt"
+
+ask_yes_no() {
+  prompt=$1
+  default=${2:-n}
+  if [ "$default" = "y" ]; then
+    suffix="[Y/n]"
+  else
+    suffix="[y/N]"
+  fi
+  printf '%s %s ' "$prompt" "$suffix"
+  IFS= read -r answer || answer=
+  case "$answer" in
+    y|Y|yes|YES) return 0 ;;
+    n|N|no|NO) return 1 ;;
+    "")
+      [ "$default" = "y" ]
+      return $?
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+host_marker() {
+  mkdir -p "$ONBOARD_DIR"
+  _agentkey_id=$(
+    {
+      hostname 2>/dev/null || uname -n 2>/dev/null || printf unknown
+      printf '\n%s\n%s\n' "${USER:-unknown}" "${HOME:-unknown}"
+    } | cksum | awk '{print $1}'
+  )
+  printf '%s/%s.done\n' "$ONBOARD_DIR" "$_agentkey_id"
+}
+
+check_platform() {
+  if [ ! -f "$AGENTKEY_DIR/lib/agentkey-env.sh" ]; then
+    echo "AgentKey runtime is incomplete: $AGENTKEY_DIR/lib/agentkey-env.sh" >&2
+    exit 1
+  fi
+  . "$AGENTKEY_DIR/lib/agentkey-env.sh"
+  agentkey_detect_platform >/dev/null || exit 1
+}
+
+check_python() {
+  if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "Python 3 is required for the DeepSeek compatibility proxy." >&2
+  echo "Install Python 3 on this computer, then run this setup again." >&2
+  exit 1
+}
+
+shell_rc_file() {
+  case "$(basename "${SHELL:-zsh}")" in
+    bash) printf '%s\n' "${HOME}/.bashrc" ;;
+    zsh|"") printf '%s\n' "${HOME}/.zshrc" ;;
+    *) printf '%s\n' "${HOME}/.profile" ;;
+  esac
+}
+
+configure_vault() {
+  mode=${1:-review}
+  if [ -f "$VAULT" ]; then
+    [ "$mode" = "review" ] || return 0
+    if ask_yes_no "Encrypted API vault already exists. Keep it?" y; then
+      return 0
+    fi
+  fi
+
+  echo
+  echo "Provider setup"
+  echo "Choose an API provider, enter its API key, then choose a local vault password."
+  "$ROOT_DIR/agentkey-secrets" init-provider
+}
+
+has_local_codex_data() {
+  [ -d "$HOME/.codex/skills" ] && return 0
+  [ -d "$HOME/.agents/skills" ] && return 0
+  [ -f "$HOME/.codex/config.toml" ] && return 0
+  [ -d "$HOME/.codex/memories" ] && return 0
+  return 1
+}
+
+maybe_install_command() {
+  if command -v agent >/dev/null 2>&1; then
+    return 0
+  fi
+  rc_file=$(shell_rc_file)
+  if [ -f "$rc_file" ] && grep -q '^# >>> AgentKey command: agent$' "$rc_file"; then
+    return 0
+  fi
+  if ask_yes_no "Install one-word shell command 'agent' for this computer?" y; then
+    "$ROOT_DIR/install-agent-command"
+  fi
+}
+
+portable_profile_exists() {
+  [ -f "$PROFILE_FILE" ] && return 0
+  [ -f "$SYNC_MANIFEST" ] && return 0
+  [ -d "$CODEX_HOME/skills" ] && [ "$(find "$CODEX_HOME/skills" -type f 2>/dev/null | wc -l | tr -d ' ')" != "0" ] && return 0
+  [ -d "$CODEX_HOME/memories" ] && [ "$(find "$CODEX_HOME/memories" -type f 2>/dev/null | wc -l | tr -d ' ')" != "0" ] && return 0
+  return 1
+}
+
+maybe_bootstrap_local_codex() {
+  marker=$(host_marker)
+  [ -f "$marker" ] && return 0
+
+  if portable_profile_exists; then
+    printf 'Portable AgentKey profile already exists. Use agent sync to update it from this computer.\n' > "$marker"
+    return 0
+  fi
+
+  if ! has_local_codex_data; then
+    printf 'No local Codex skills/MCP/memories found for bootstrap.\n' > "$marker"
+    return 0
+  fi
+
+  echo
+  echo "No portable AgentKey profile exists yet."
+  echo "Bootstrap should normally happen once on your main computer."
+  echo "It copies local Codex skills, memories, plugins cache, and MCP/plugin config into the USB."
+  echo "It intentionally skips auth.json, sessions, SQLite databases, logs, and OAuth tokens."
+  if ask_yes_no "Bootstrap AgentKey from this computer's local Codex profile?" y; then
+    "$ROOT_DIR/sync-local-codex"
+    printf 'bootstrapped\n' > "$marker"
+  else
+    "$ROOT_DIR/agentkey-profile" refresh >/dev/null 2>&1 || true
+    printf 'bootstrap skipped\n' > "$marker"
+  fi
+}
+
+default_workdir() {
+  case "$(pwd)" in
+    "$ROOT_DIR"|"$ROOT_DIR"/)
+      if [ -d "$HOME/Downloads" ]; then
+        printf '%s\n' "$HOME/Downloads"
+      else
+        printf '%s\n' "$HOME"
+      fi
+      ;;
+    *)
+      pwd
+      ;;
+  esac
+}
+
+run_setup() {
+  mode=${1:-review}
+  check_platform
+  check_python
+  configure_vault "$mode"
+  maybe_install_command
+  maybe_bootstrap_local_codex
+  "$ROOT_DIR/agentkey-profile" refresh >/dev/null 2>&1 || true
+  echo
+  echo "AgentKey is ready."
+}
+
+run_start() {
+  case "${1:-}" in
+    -h|--help|help)
+      usage
+      return 0
+      ;;
+  esac
+  run_setup quick
+  suggested=$(default_workdir)
+  printf 'Project directory [%s]: ' "$suggested"
+  IFS= read -r workdir || workdir=
+  [ -n "$workdir" ] || workdir=$suggested
+  exec "$ROOT_DIR/agent" --cd "$workdir" "$@"
+}
+
+usage() {
+  cat <<EOF
+AgentKey setup
+
+Usage:
+  ./start
+  ./agentkey-setup
+  ./agentkey-setup start
+  ./agentkey-setup update
+  ./agentkey-doctor
+  ./agentkey-profile export
+  ./agentkey-status
+  ./sync-local-codex
+
+Daily use after setup:
+  agent --cd ~/Downloads
+  agent status
+  agent sync
+  agent doctor
+  agent profile export
+  agent update
+EOF
+}
+
+cmd=${1:-setup}
+case "$cmd" in
+  setup)
+    run_setup
+    ;;
+  start)
+    shift
+    run_start "$@"
+    ;;
+  update)
+    shift
+    exec "$ROOT_DIR/agentkey-update" "$@"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    usage
+    exit 1
+    ;;
+esac

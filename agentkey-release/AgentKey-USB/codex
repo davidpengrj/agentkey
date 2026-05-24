@@ -1,0 +1,79 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGENTKEY_DIR="$ROOT_DIR/agentkey"
+
+. "$AGENTKEY_DIR/lib/agentkey-env.sh"
+agentkey_detect_platform || exit 1
+
+BIN="$AGENTKEY_DIR/bin/$AGENTKEY_PLATFORM/codex"
+if [ ! -f "$BIN" ]; then
+  echo "Codex binary not found: $BIN" >&2
+  exit 1
+fi
+
+mkdir -p "$AGENTKEY_DIR/home/.codex" "$AGENTKEY_DIR/home/.cache"
+
+export CODEX_HOME="$AGENTKEY_DIR/home/.codex"
+export CODEX_PORTABLE_ROOT="$AGENTKEY_DIR"
+export PATH="$AGENTKEY_DIR/bin/$AGENTKEY_PLATFORM:$PATH"
+export AGENTKEY_DEEPSEEK_PROXY_PID_FILE="$AGENTKEY_DIR/home/.codex/log/responses-gateway.$$.pid"
+
+AGENTKEY_LOOPBACK_NO_PROXY="127.0.0.1,localhost,::1"
+if [ -n "${NO_PROXY:-}" ]; then
+  export NO_PROXY="$AGENTKEY_LOOPBACK_NO_PROXY,$NO_PROXY"
+else
+  export NO_PROXY="$AGENTKEY_LOOPBACK_NO_PROXY"
+fi
+if [ -n "${no_proxy:-}" ]; then
+  export no_proxy="$AGENTKEY_LOOPBACK_NO_PROXY,$no_proxy"
+else
+  export no_proxy="$AGENTKEY_LOOPBACK_NO_PROXY"
+fi
+unset AGENTKEY_LOOPBACK_NO_PROXY
+
+agentkey_load_vault || exit 1
+
+if ! agentkey_has_sqlite_home_arg "$@"; then
+  SQLITE_HOME=$(agentkey_sqlite_home)
+  mkdir -p "$SQLITE_HOME"
+  set -- -c "sqlite_home=\"$SQLITE_HOME\"" "$@"
+fi
+
+PROFILE_TO_USE=$(agentkey_profile_from_args "$@" || true)
+if agentkey_apply_default_profile "$@"; then
+  set -- --profile "$AGENTKEY_CODEX_PROFILE" "$@"
+  PROFILE_TO_USE="$AGENTKEY_CODEX_PROFILE"
+fi
+
+case "$PROFILE_TO_USE" in
+  agentkey)
+    PROXY_BASE=$(agentkey_start_responses_gateway) || exit 1
+    set -- -c "model_providers.agentkey.base_url=\"$PROXY_BASE/v1\"" "$@"
+    agentkey_provider_env_defaults
+    if ! agentkey_has_model_arg "$@"; then
+      set -- --model "$AGENTKEY_MODEL" "$@"
+    fi
+    ;;
+  deepseek|deepseek-pro)
+    PROXY_BASE=$(agentkey_start_responses_gateway) || exit 1
+    set -- -c "model_providers.agentkey.base_url=\"$PROXY_BASE/v1\"" "$@"
+    ;;
+esac
+
+cleanup() {
+  _agentkey_proxy_pid=${AGENTKEY_DEEPSEEK_PROXY_PID:-}
+  if [ -z "$_agentkey_proxy_pid" ] && [ -f "$AGENTKEY_DEEPSEEK_PROXY_PID_FILE" ]; then
+    _agentkey_proxy_pid=$(cat "$AGENTKEY_DEEPSEEK_PROXY_PID_FILE")
+  fi
+  if [ -n "$_agentkey_proxy_pid" ]; then
+    kill "$_agentkey_proxy_pid" >/dev/null 2>&1 || true
+  fi
+  rm -f "$AGENTKEY_DEEPSEEK_PROXY_PID_FILE" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+"$BIN" "$@"
+STATUS=$?
+exit "$STATUS"

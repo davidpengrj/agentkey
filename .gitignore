@@ -1,0 +1,7 @@
+.DS_Store
+._*
+agentkey-usb-demo-*.tar.gz
+agentkey-release/AgentKey-USB/agentkey/bin/**
+agentkey-release/AgentKey-USB/agentkey/home/.codex/tmp/**
+__pycache__/
+*.pyc

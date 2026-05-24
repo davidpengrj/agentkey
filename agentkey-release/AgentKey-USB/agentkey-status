@@ -1,0 +1,137 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGENTKEY_DIR="$ROOT_DIR/agentkey"
+CODEX_HOME="$AGENTKEY_DIR/home/.codex"
+UNLOCK=0
+
+usage() {
+  cat <<'EOF'
+AgentKey status
+
+Usage:
+  agent status
+  agent status --unlock
+
+Shows the portable runtime, vault, profile, skills, memories, MCP, and update
+state. By default it does not unlock the encrypted vault.
+EOF
+}
+
+count_files() {
+  _dir=$1
+  [ -d "$_dir" ] || {
+    printf '0'
+    return
+  }
+  find "$_dir" -type f 2>/dev/null | wc -l | tr -d ' '
+}
+
+human_size() {
+  _path=$1
+  [ -e "$_path" ] || {
+    printf 'missing'
+    return
+  }
+  du -sh "$_path" 2>/dev/null | awk '{print $1}'
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --unlock) UNLOCK=1 ;;
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+echo "AgentKey status"
+echo "Root: $ROOT_DIR"
+
+if [ -f "$AGENTKEY_DIR/VERSION" ]; then
+  echo "Version: $(sed -n '1p' "$AGENTKEY_DIR/VERSION")"
+else
+  echo "Version: unknown"
+fi
+
+if [ -f "$AGENTKEY_DIR/lib/agentkey-env.sh" ]; then
+  . "$AGENTKEY_DIR/lib/agentkey-env.sh"
+  if agentkey_detect_platform >/dev/null 2>&1; then
+    echo "Platform: $AGENTKEY_PLATFORM"
+  else
+    echo "Platform: unsupported ($(uname -s) $(uname -m))"
+  fi
+else
+  echo "Platform: runtime env missing"
+fi
+
+if [ -n "${AGENTKEY_PLATFORM:-}" ] && [ -x "$AGENTKEY_DIR/bin/$AGENTKEY_PLATFORM/codex" ]; then
+  CODEX_VERSION=$(AGENTKEY_NO_UNLOCK=1 "$ROOT_DIR/codex" --version 2>/dev/null || true)
+  echo "Codex: ${CODEX_VERSION:-present}"
+else
+  echo "Codex: missing for current platform"
+fi
+
+if [ -f "$AGENTKEY_DIR/secrets/secrets.env.age" ]; then
+  echo "Vault: present (encrypted)"
+else
+  echo "Vault: missing"
+fi
+
+if [ "$UNLOCK" -eq 1 ]; then
+  if [ -f "$AGENTKEY_DIR/secrets/secrets.env.age" ]; then
+    CODEX_PORTABLE_ROOT="$AGENTKEY_DIR"
+    export CODEX_PORTABLE_ROOT
+    agentkey_load_vault || {
+      echo "Provider: unlock failed"
+      exit 1
+    }
+    agentkey_provider_env_defaults
+    echo "Provider: ${AGENTKEY_PROVIDER:-unknown}"
+    echo "Model: ${AGENTKEY_MODEL:-unknown}"
+    echo "API base URL: ${AGENTKEY_API_BASE_URL:-unknown}"
+  else
+    echo "Provider: not configured"
+  fi
+else
+  echo "Provider: locked (use agent status --unlock)"
+fi
+
+echo "Skills files: $(count_files "$CODEX_HOME/skills")"
+echo "Memory files: $(count_files "$CODEX_HOME/memories")"
+echo "Plugin cache files: $(count_files "$CODEX_HOME/plugins")"
+
+if [ -f "$CODEX_HOME/config.toml" ]; then
+  MCP_COUNT=$(grep -c '^\[mcp_servers\.' "$CODEX_HOME/config.toml" 2>/dev/null || true)
+  echo "MCP servers in config: $MCP_COUNT"
+else
+  echo "MCP servers in config: config missing"
+fi
+
+if [ -f "$AGENTKEY_DIR/profile.toml" ]; then
+  echo "Profile: present"
+else
+  echo "Profile: missing (run agent profile refresh)"
+fi
+
+if [ -f "$CODEX_HOME/agentkey-sync-manifest.txt" ]; then
+  echo "Sync: $(sed -n '1p' "$CODEX_HOME/agentkey-sync-manifest.txt")"
+else
+  echo "Sync: never bootstrapped from local Codex"
+fi
+
+if [ -f "$AGENTKEY_DIR/UPDATE_REPO" ]; then
+  echo "Update repo: $(sed -n '1p' "$AGENTKEY_DIR/UPDATE_REPO")"
+else
+  echo "Update repo: not configured"
+fi
+
+echo "Portable home size: $(human_size "$CODEX_HOME")"

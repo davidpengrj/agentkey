@@ -1,0 +1,38 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "${1:-}" in
+  -h|--help|help)
+    exec "$ROOT_DIR/agentkey-setup" help
+    ;;
+  doctor)
+    shift
+    exec "$ROOT_DIR/agentkey-doctor" "$@"
+    ;;
+  profile)
+    shift
+    exec "$ROOT_DIR/agentkey-profile" "$@"
+    ;;
+  status)
+    shift
+    exec "$ROOT_DIR/agentkey-status" "$@"
+    ;;
+  sync)
+    shift
+    exec "$ROOT_DIR/sync-local-codex" "$@"
+    ;;
+  test-provider|provider-test)
+    shift
+    exec "$ROOT_DIR/agentkey-provider-test" "$@"
+    ;;
+  update)
+    shift
+    exec "$ROOT_DIR/agentkey-update" "$@"
+    ;;
+esac
+
+if [ "${AGENTKEY_NO_UNLOCK:-}" != "1" ] && [ ! -f "$ROOT_DIR/agentkey/secrets/secrets.env.age" ]; then
+  "$ROOT_DIR/agentkey-setup" setup
+fi
+exec "$ROOT_DIR/codex-deepseek" "$@"

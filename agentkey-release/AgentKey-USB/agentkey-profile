@@ -1,0 +1,220 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGENTKEY_DIR="$ROOT_DIR/agentkey"
+CODEX_HOME="$AGENTKEY_DIR/home/.codex"
+PROFILE_FILE="$AGENTKEY_DIR/profile.toml"
+TMP_DIR=
+YES=0
+
+usage() {
+  cat <<'EOF'
+AgentKey profile
+
+Usage:
+  agent profile show
+  agent profile refresh
+  agent profile export [profile.tar.gz]
+  agent profile import profile.tar.gz [--yes]
+
+The profile archive carries the portable agent environment:
+encrypted vault, Codex config, skills, memories, MCP/plugin config, agents,
+external skill repos, vendor imports, and plugin cache. It intentionally skips
+auth.json, sessions, logs, SQLite databases, and temporary files.
+EOF
+}
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+cleanup() {
+  [ -z "${TMP_DIR:-}" ] || rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+copy_tree() {
+  _src=$1
+  _dst=$2
+  [ -d "$_src" ] || return 0
+  mkdir -p "$_dst"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a \
+      --exclude '.DS_Store' \
+      --exclude '._*' \
+      --exclude 'auth.json' \
+      --exclude 'sessions' \
+      --exclude 'archived_sessions' \
+      --exclude '*.sqlite' \
+      --exclude '*.sqlite-shm' \
+      --exclude '*.sqlite-wal' \
+      --exclude 'log' \
+      "$_src/" "$_dst/"
+  else
+    (cd "$_src" && tar cf - .) | (cd "$_dst" && tar xf -)
+    find "$_dst" \( -name '.DS_Store' -o -name '._*' -o -name 'auth.json' -o -name '*.sqlite' -o -name '*.sqlite-shm' -o -name '*.sqlite-wal' \) -delete 2>/dev/null || true
+    rm -rf "$_dst/sessions" "$_dst/archived_sessions" "$_dst/log"
+  fi
+}
+
+copy_file() {
+  _src=$1
+  _dst=$2
+  [ -f "$_src" ] || return 0
+  mkdir -p "$(dirname "$_dst")"
+  cp "$_src" "$_dst"
+}
+
+count_files() {
+  _dir=$1
+  [ -d "$_dir" ] || {
+    printf '0'
+    return
+  }
+  find "$_dir" -type f 2>/dev/null | wc -l | tr -d ' '
+}
+
+refresh_profile() {
+  mkdir -p "$AGENTKEY_DIR"
+  cat > "$PROFILE_FILE" <<EOF
+# AgentKey portable profile
+version = "1"
+updated_at = "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+root = "."
+codex_home = "agentkey/home/.codex"
+vault = "agentkey/secrets/secrets.env.age"
+skills_files = "$(count_files "$CODEX_HOME/skills")"
+memory_files = "$(count_files "$CODEX_HOME/memories")"
+plugin_files = "$(count_files "$CODEX_HOME/plugins")"
+EOF
+  echo "Profile refreshed: $PROFILE_FILE"
+}
+
+show_profile() {
+  [ -f "$PROFILE_FILE" ] || refresh_profile >/dev/null
+  sed -n '1,120p' "$PROFILE_FILE"
+}
+
+export_profile() {
+  _out=${1:-}
+  [ -n "$_out" ] || _out="$ROOT_DIR/agentkey-profile-$(date +%Y%m%d-%H%M%S).tar.gz"
+  refresh_profile >/dev/null
+
+  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agentkey-profile.XXXXXX")
+  _bundle="$TMP_DIR/AgentKey-profile"
+  mkdir -p "$_bundle/agentkey/home/.codex" "$_bundle/agentkey/secrets"
+
+  copy_file "$PROFILE_FILE" "$_bundle/agentkey/profile.toml"
+  copy_file "$AGENTKEY_DIR/secrets/secrets.env.age" "$_bundle/agentkey/secrets/secrets.env.age"
+  copy_file "$CODEX_HOME/config.toml" "$_bundle/agentkey/home/.codex/config.toml"
+  copy_file "$CODEX_HOME/AGENTS.md" "$_bundle/agentkey/home/.codex/AGENTS.md"
+  copy_file "$CODEX_HOME/models_cache.json" "$_bundle/agentkey/home/.codex/models_cache.json"
+  copy_file "$CODEX_HOME/.codex-global-state.json" "$_bundle/agentkey/home/.codex/.codex-global-state.json"
+
+  copy_tree "$CODEX_HOME/skills" "$_bundle/agentkey/home/.codex/skills"
+  copy_tree "$CODEX_HOME/memories" "$_bundle/agentkey/home/.codex/memories"
+  copy_tree "$CODEX_HOME/agents" "$_bundle/agentkey/home/.codex/agents"
+  copy_tree "$CODEX_HOME/plugins" "$_bundle/agentkey/home/.codex/plugins"
+  copy_tree "$CODEX_HOME/external-skill-repos" "$_bundle/agentkey/home/.codex/external-skill-repos"
+  copy_tree "$CODEX_HOME/vendor_imports" "$_bundle/agentkey/home/.codex/vendor_imports"
+
+  cat > "$_bundle/README.txt" <<'EOF'
+AgentKey profile archive.
+
+Import with:
+  agent profile import this-file.tar.gz
+
+The API vault is encrypted. No plaintext API key is stored here.
+EOF
+
+  mkdir -p "$(dirname "$_out")"
+  COPYFILE_DISABLE=1 tar -czf "$_out" -C "$TMP_DIR" AgentKey-profile
+  echo "Profile exported: $_out"
+}
+
+confirm_import() {
+  [ "$YES" -eq 1 ] && return 0
+  [ -t 0 ] || die "Refusing interactive import in non-TTY. Re-run with --yes."
+  printf 'Import will overwrite portable profile data on this AgentKey. Continue? [y/N] '
+  IFS= read -r _answer || _answer=
+  case "$_answer" in
+    y|Y|yes|YES) return 0 ;;
+    *) die "Import cancelled." ;;
+  esac
+}
+
+import_profile() {
+  _archive=$1
+  [ -f "$_archive" ] || die "Profile archive not found: $_archive"
+  confirm_import
+
+  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agentkey-profile-import.XXXXXX")
+  tar -xzf "$_archive" -C "$TMP_DIR"
+  _bundle="$TMP_DIR/AgentKey-profile"
+  [ -d "$_bundle/agentkey" ] || die "Archive does not contain AgentKey-profile/agentkey."
+
+  _stamp=$(date +%Y%m%d-%H%M%S)
+  _backup="$AGENTKEY_DIR/profile-backups/$_stamp"
+  mkdir -p "$_backup"
+  copy_file "$PROFILE_FILE" "$_backup/profile.toml"
+  copy_file "$AGENTKEY_DIR/secrets/secrets.env.age" "$_backup/secrets.env.age"
+  copy_file "$CODEX_HOME/config.toml" "$_backup/config.toml"
+  copy_tree "$CODEX_HOME/skills" "$_backup/skills"
+  copy_tree "$CODEX_HOME/memories" "$_backup/memories"
+
+  copy_file "$_bundle/agentkey/profile.toml" "$PROFILE_FILE"
+  copy_file "$_bundle/agentkey/secrets/secrets.env.age" "$AGENTKEY_DIR/secrets/secrets.env.age"
+  copy_file "$_bundle/agentkey/home/.codex/config.toml" "$CODEX_HOME/config.toml"
+  copy_file "$_bundle/agentkey/home/.codex/AGENTS.md" "$CODEX_HOME/AGENTS.md"
+  copy_file "$_bundle/agentkey/home/.codex/models_cache.json" "$CODEX_HOME/models_cache.json"
+  copy_file "$_bundle/agentkey/home/.codex/.codex-global-state.json" "$CODEX_HOME/.codex-global-state.json"
+
+  copy_tree "$_bundle/agentkey/home/.codex/skills" "$CODEX_HOME/skills"
+  copy_tree "$_bundle/agentkey/home/.codex/memories" "$CODEX_HOME/memories"
+  copy_tree "$_bundle/agentkey/home/.codex/agents" "$CODEX_HOME/agents"
+  copy_tree "$_bundle/agentkey/home/.codex/plugins" "$CODEX_HOME/plugins"
+  copy_tree "$_bundle/agentkey/home/.codex/external-skill-repos" "$CODEX_HOME/external-skill-repos"
+  copy_tree "$_bundle/agentkey/home/.codex/vendor_imports" "$CODEX_HOME/vendor_imports"
+
+  find "$CODEX_HOME" \( -name '._*' -o -name '.DS_Store' -o -name 'auth.json' -o -name '*.sqlite' -o -name '*.sqlite-shm' -o -name '*.sqlite-wal' \) -delete 2>/dev/null || true
+  rm -rf "$CODEX_HOME/sessions" "$CODEX_HOME/archived_sessions"
+
+  echo "Profile imported."
+  echo "Backup: $_backup"
+}
+
+cmd=${1:-show}
+case "$cmd" in
+  show)
+    show_profile
+    ;;
+  refresh)
+    refresh_profile
+    ;;
+  export)
+    shift
+    export_profile "${1:-}"
+    ;;
+  import)
+    shift
+    archive=${1:-}
+    [ -n "$archive" ] || die "Missing profile archive."
+    shift || true
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --yes|-y) YES=1 ;;
+        *) die "Unknown import option: $1" ;;
+      esac
+      shift
+    done
+    import_profile "$archive"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    die "Unknown profile command: $cmd"
+    ;;
+esac

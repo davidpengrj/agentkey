@@ -1,0 +1,62 @@
+# AgentKey demo Codex config.
+# This file is portable because /codex sets CODEX_HOME to agentkey/home/.codex.
+
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+personality = "pragmatic"
+
+[history]
+persistence = "save-all"
+
+[model_providers.agentkey]
+name = "AgentKey Provider Gateway"
+base_url = "https://api.deepseek.com/v1"
+env_key = "AGENTKEY_API_KEY"
+env_key_instructions = "Run ./start from the AgentKey USB root and enter provider API credentials."
+wire_api = "responses"
+request_max_retries = 2
+stream_max_retries = 2
+stream_idle_timeout_ms = 300000
+
+[profiles.agentkey]
+model_provider = "agentkey"
+model = "deepseek-v4-flash"
+model_context_window = 1048576
+model_max_output_tokens = 32768
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+web_search = "disabled"
+
+[model_providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/v1"
+env_key = "AGENTKEY_API_KEY"
+env_key_instructions = "Run ./start from the AgentKey USB root and enter provider API credentials."
+wire_api = "responses"
+request_max_retries = 2
+stream_max_retries = 2
+stream_idle_timeout_ms = 300000
+
+[profiles.deepseek]
+model_provider = "agentkey"
+model = "deepseek-v4-flash"
+model_context_window = 1048576
+model_max_output_tokens = 32768
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+web_search = "disabled"
+
+[profiles.deepseek-pro]
+model_provider = "agentkey"
+model = "deepseek-v4-pro"
+model_context_window = 1048576
+model_max_output_tokens = 32768
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+web_search = "disabled"
+
+[projects."/Volumes/USB/agent"]
+trust_level = "trusted"
+
+[tui.model_availability_nux]
+"gpt-5.5" = 1

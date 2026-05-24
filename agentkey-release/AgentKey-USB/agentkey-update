@@ -1,0 +1,226 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGENTKEY_DIR="$ROOT_DIR/agentkey"
+TMP_DIR=
+
+usage() {
+  cat <<'EOF'
+AgentKey updater
+
+Usage:
+  agent update
+  ./agentkey-update
+  ./agentkey-update --from /path/to/agentkey-usb-demo.tar.gz
+  ./agentkey-update --from https://example.com/agentkey-usb-demo.tar.gz
+
+Default remote update uses AGENTKEY_REPO or agentkey/UPDATE_REPO:
+  AGENTKEY_REPO=owner/repo ./agentkey-update
+
+The updater preserves:
+  agentkey/secrets
+  agentkey/profile.toml
+  agentkey/profile-backups
+  agentkey/home/.codex
+  agentkey/home/.cache
+EOF
+}
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+cleanup() {
+  if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+copy_tree() {
+  _src=$1
+  _dst=$2
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a "$_src/" "$_dst/"
+  else
+    mkdir -p "$_dst"
+    (cd "$_src" && tar cf - .) | (cd "$_dst" && tar xf -)
+  fi
+}
+
+preserve_path() {
+  _src=$1
+  _dst=$2
+  [ -e "$_src" ] || return 0
+  mkdir -p "$(dirname "$_dst")"
+  if [ -d "$_src" ]; then
+    mkdir -p "$_dst"
+    copy_tree "$_src" "$_dst"
+  else
+    cp "$_src" "$_dst"
+  fi
+}
+
+current_version() {
+  if [ -f "$AGENTKEY_DIR/VERSION" ]; then
+    sed -n '1p' "$AGENTKEY_DIR/VERSION"
+  else
+    echo "unknown"
+  fi
+}
+
+repo_from_config() {
+  if [ -n "${AGENTKEY_REPO:-}" ]; then
+    printf '%s\n' "$AGENTKEY_REPO"
+    return 0
+  fi
+  if [ -f "$AGENTKEY_DIR/UPDATE_REPO" ]; then
+    sed -n '1p' "$AGENTKEY_DIR/UPDATE_REPO"
+    return 0
+  fi
+  return 1
+}
+
+latest_asset_url() {
+  _repo=$1
+  _api=${GITHUB_API_URL:-https://api.github.com}
+  _json="$TMP_DIR/latest-release.json"
+
+  command -v curl >/dev/null 2>&1 || die "curl is required for remote updates."
+  curl -fsSL -H "Accept: application/vnd.github+json" "$_api/repos/$_repo/releases/latest" > "$_json"
+  awk -F'"' '
+    /browser_download_url/ && /agentkey-usb-demo-.*full.tar.gz/ {
+      print $4
+      exit
+    }
+  ' "$_json"
+}
+
+download_to() {
+  _src=$1
+  _dst=$2
+  case "$_src" in
+    http://*|https://*)
+      command -v curl >/dev/null 2>&1 || die "curl is required to download updates."
+      curl -fL "$_src" -o "$_dst"
+      ;;
+    *)
+      [ -f "$_src" ] || die "Update archive not found: $_src"
+      cp "$_src" "$_dst"
+      ;;
+  esac
+}
+
+payload_from_archive() {
+  _archive=$1
+  _extract_dir=$2
+  tar -xzf "$_archive" -C "$_extract_dir"
+
+  if [ -d "$_extract_dir/agentkey-release/AgentKey-USB" ]; then
+    printf '%s\n' "$_extract_dir/agentkey-release/AgentKey-USB"
+  elif [ -d "$_extract_dir/AgentKey-USB" ]; then
+    printf '%s\n' "$_extract_dir/AgentKey-USB"
+  elif [ -f "$_extract_dir/start" ] && [ -d "$_extract_dir/agentkey" ]; then
+    printf '%s\n' "$_extract_dir"
+  else
+    die "Archive does not contain an AgentKey USB payload."
+  fi
+}
+
+run_self_check() {
+  for _script in start agent activate agentkey-setup agentkey-secrets agentkey-update agentkey-doctor agentkey-profile agentkey-status agentkey-provider-test agentkey-runtime-fetch codex codex-deepseek install-agent-command sync-local-codex; do
+    [ -f "$ROOT_DIR/$_script" ] || die "Missing updated file: $_script"
+    sh -n "$ROOT_DIR/$_script" || die "Shell syntax check failed: $_script"
+  done
+
+  if AGENTKEY_NO_UNLOCK=1 "$ROOT_DIR/codex" --version >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -x "$ROOT_DIR/agentkey-runtime-fetch" ]; then
+    echo "Codex runtime missing for this platform; fetching it now..."
+    "$ROOT_DIR/agentkey-runtime-fetch"
+    AGENTKEY_NO_UNLOCK=1 "$ROOT_DIR/codex" --version >/dev/null 2>&1 || die "Updated Codex runtime check failed after fetch."
+    return 0
+  fi
+  die "Updated Codex runtime check failed."
+}
+
+SOURCE=
+case "${1:-}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+  --from)
+    SOURCE=${2:-}
+    [ -n "$SOURCE" ] || die "Missing archive path or URL after --from."
+    ;;
+  "")
+    ;;
+  *)
+    SOURCE=$1
+    ;;
+esac
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agentkey-update.XXXXXX")
+
+if [ -z "$SOURCE" ]; then
+  REPO=$(repo_from_config || true)
+  [ -n "$REPO" ] || die "No update repo configured. Set AGENTKEY_REPO=owner/repo or use --from archive.tar.gz."
+  echo "Checking latest AgentKey release from GitHub: $REPO"
+  SOURCE=$(latest_asset_url "$REPO")
+  [ -n "$SOURCE" ] || die "No matching agentkey-usb-demo full asset found in latest release."
+fi
+
+ARCHIVE="$TMP_DIR/update.tar.gz"
+EXTRACT_DIR="$TMP_DIR/extract"
+PRESERVE_DIR="$TMP_DIR/preserve"
+mkdir -p "$EXTRACT_DIR" "$PRESERVE_DIR"
+
+echo "Current AgentKey version: $(current_version)"
+echo "Fetching update: $SOURCE"
+download_to "$SOURCE" "$ARCHIVE"
+PAYLOAD_DIR=$(payload_from_archive "$ARCHIVE" "$EXTRACT_DIR")
+
+preserve_path "$ROOT_DIR/agentkey/secrets" "$PRESERVE_DIR/agentkey/secrets"
+preserve_path "$ROOT_DIR/agentkey/profile.toml" "$PRESERVE_DIR/agentkey/profile.toml"
+preserve_path "$ROOT_DIR/agentkey/profile-backups" "$PRESERVE_DIR/agentkey/profile-backups"
+preserve_path "$ROOT_DIR/agentkey/home/.codex" "$PRESERVE_DIR/agentkey/home/.codex"
+preserve_path "$ROOT_DIR/agentkey/home/.cache" "$PRESERVE_DIR/agentkey/home/.cache"
+
+echo "Installing update into: $ROOT_DIR"
+rm -rf \
+  "$ROOT_DIR/agentkey/bin/win-x64" \
+  "$ROOT_DIR/agentkey/bin/win-arm64" \
+  "$ROOT_DIR/agentkey-secrets.ps1" \
+  "$ROOT_DIR/codex.cmd" \
+  "$ROOT_DIR/codex.ps1" \
+  "$ROOT_DIR/codex-deepseek.cmd" \
+  "$ROOT_DIR/codex-deepseek.ps1"
+copy_tree "$PAYLOAD_DIR" "$ROOT_DIR"
+copy_tree "$PRESERVE_DIR" "$ROOT_DIR"
+
+chmod +x \
+  "$ROOT_DIR/start" \
+  "$ROOT_DIR/agent" \
+  "$ROOT_DIR/activate" \
+  "$ROOT_DIR/agentkey-setup" \
+  "$ROOT_DIR/agentkey-secrets" \
+  "$ROOT_DIR/agentkey-update" \
+  "$ROOT_DIR/agentkey-doctor" \
+  "$ROOT_DIR/agentkey-profile" \
+  "$ROOT_DIR/agentkey-status" \
+  "$ROOT_DIR/agentkey-provider-test" \
+  "$ROOT_DIR/agentkey-runtime-fetch" \
+  "$ROOT_DIR/codex" \
+  "$ROOT_DIR/codex-deepseek" \
+  "$ROOT_DIR/install-agent-command" \
+  "$ROOT_DIR/sync-local-codex" 2>/dev/null || true
+
+find "$ROOT_DIR" -name '._*' -type f -delete 2>/dev/null || true
+run_self_check
+
+echo "AgentKey updated."
+echo "Version: $(current_version)"

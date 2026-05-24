@@ -1,0 +1,95 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGENTKEY_DIR="$ROOT_DIR/agentkey"
+CODEX_TAG=${CODEX_TAG:-rust-v0.133.0}
+AGE_VERSION=${AGE_VERSION:-v1.2.1}
+TMP_DIR=
+
+usage() {
+  cat <<'EOF'
+AgentKey runtime fetcher
+
+Usage:
+  ./agentkey-runtime-fetch
+
+Downloads the current platform's Codex and age binaries into:
+  agentkey/bin/<platform>/
+
+This is mainly used by the lite release package.
+EOF
+}
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+cleanup() {
+  [ -z "${TMP_DIR:-}" ] || rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+case "${1:-}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+esac
+
+[ -f "$AGENTKEY_DIR/lib/agentkey-env.sh" ] || die "Missing runtime env: $AGENTKEY_DIR/lib/agentkey-env.sh"
+. "$AGENTKEY_DIR/lib/agentkey-env.sh"
+agentkey_detect_platform || exit 1
+
+command -v curl >/dev/null 2>&1 || die "curl is required to fetch runtimes."
+command -v tar >/dev/null 2>&1 || die "tar is required to extract runtimes."
+
+case "$AGENTKEY_PLATFORM" in
+  darwin-arm64)
+    CODEX_ASSET=codex-aarch64-apple-darwin.tar.gz
+    AGE_ASSET=age-$AGE_VERSION-darwin-arm64.tar.gz
+    ;;
+  darwin-x64)
+    CODEX_ASSET=codex-x86_64-apple-darwin.tar.gz
+    AGE_ASSET=age-$AGE_VERSION-darwin-amd64.tar.gz
+    ;;
+  linux-arm64)
+    CODEX_ASSET=codex-aarch64-unknown-linux-musl.tar.gz
+    AGE_ASSET=age-$AGE_VERSION-linux-arm64.tar.gz
+    ;;
+  linux-x64)
+    CODEX_ASSET=codex-x86_64-unknown-linux-musl.tar.gz
+    AGE_ASSET=age-$AGE_VERSION-linux-amd64.tar.gz
+    ;;
+  *)
+    die "Unsupported platform: $AGENTKEY_PLATFORM"
+    ;;
+esac
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agentkey-runtime.XXXXXX")
+DEST="$AGENTKEY_DIR/bin/$AGENTKEY_PLATFORM"
+mkdir -p "$DEST"
+
+CODEX_URL="https://github.com/openai/codex/releases/download/$CODEX_TAG/$CODEX_ASSET"
+AGE_URL="https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/$AGE_ASSET"
+
+echo "Fetching Codex runtime: $CODEX_URL"
+curl -fL "$CODEX_URL" -o "$TMP_DIR/codex.tar.gz"
+mkdir -p "$TMP_DIR/codex"
+tar -xzf "$TMP_DIR/codex.tar.gz" -C "$TMP_DIR/codex"
+CODEX_BIN=$(find "$TMP_DIR/codex" -type f -name 'codex*' | head -n 1)
+[ -n "$CODEX_BIN" ] || die "Downloaded Codex archive did not contain a codex binary."
+cp "$CODEX_BIN" "$DEST/codex"
+chmod +x "$DEST/codex"
+
+echo "Fetching age runtime: $AGE_URL"
+curl -fL "$AGE_URL" -o "$TMP_DIR/age.tar.gz"
+mkdir -p "$TMP_DIR/age"
+tar -xzf "$TMP_DIR/age.tar.gz" -C "$TMP_DIR/age"
+AGE_BIN=$(find "$TMP_DIR/age" -type f -name age | head -n 1)
+[ -n "$AGE_BIN" ] || die "Downloaded age archive did not contain an age binary."
+cp "$AGE_BIN" "$DEST/age"
+chmod +x "$DEST/age"
+
+echo "Runtime installed: $DEST"

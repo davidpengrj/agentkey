@@ -1,0 +1,129 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGENTKEY_DIR="$ROOT_DIR/agentkey"
+CODEX_PORTABLE_ROOT="$AGENTKEY_DIR"
+export CODEX_PORTABLE_ROOT
+PID_FILE="$AGENTKEY_DIR/home/.codex/log/provider-test.$$.pid"
+TMP_RESPONSE=
+
+usage() {
+  cat <<'EOF'
+AgentKey provider test
+
+Usage:
+  agent test-provider
+  ./agentkey-provider-test
+
+The test unlocks the encrypted vault when needed, starts the local provider
+gateway, and sends one tiny Responses API request through the configured model.
+EOF
+}
+
+cleanup() {
+  if [ -f "$PID_FILE" ]; then
+    _pid=$(cat "$PID_FILE" 2>/dev/null || true)
+    [ -z "$_pid" ] || kill "$_pid" >/dev/null 2>&1 || true
+    rm -f "$PID_FILE"
+  fi
+  [ -z "${TMP_RESPONSE:-}" ] || rm -f "$TMP_RESPONSE"
+}
+trap cleanup EXIT INT TERM
+
+case "${1:-}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+esac
+
+if [ ! -f "$AGENTKEY_DIR/lib/agentkey-env.sh" ]; then
+  echo "AgentKey runtime is incomplete: $AGENTKEY_DIR/lib/agentkey-env.sh" >&2
+  exit 1
+fi
+
+. "$AGENTKEY_DIR/lib/agentkey-env.sh"
+agentkey_detect_platform || exit 1
+
+mkdir -p "$AGENTKEY_DIR/home/.codex/log"
+export AGENTKEY_DEEPSEEK_PROXY_PID_FILE="$PID_FILE"
+
+agentkey_load_vault || exit 1
+agentkey_provider_env_defaults
+
+if [ -z "${AGENTKEY_API_KEY:-}" ]; then
+  echo "Provider test failed: AGENTKEY_API_KEY is missing." >&2
+  exit 1
+fi
+
+command -v curl >/dev/null 2>&1 || {
+  echo "Provider test failed: curl is required." >&2
+  exit 1
+}
+
+if command -v python3 >/dev/null 2>&1; then
+  PYTHON=python3
+elif command -v python >/dev/null 2>&1; then
+  PYTHON=python
+else
+  echo "Provider test failed: Python 3 is required." >&2
+  exit 1
+fi
+
+PROXY_BASE=$(agentkey_start_responses_gateway) || exit 1
+TMP_RESPONSE=$(mktemp "${TMPDIR:-/tmp}/agentkey-provider-test.XXXXXX")
+
+REQUEST_JSON=$(printf '{"model":"%s","input":"Say this short sentence in plain text: AgentKey provider test ok","max_output_tokens":128,"temperature":0,"reasoning_effort":"low"}' "$AGENTKEY_MODEL")
+HTTP_CODE=$(
+  curl -sS -o "$TMP_RESPONSE" -w '%{http_code}' \
+    -H 'content-type: application/json' \
+    -d "$REQUEST_JSON" \
+    "$PROXY_BASE/v1/responses" || true
+)
+
+if [ "$HTTP_CODE" = "200" ]; then
+  if REPLY_TEXT=$("$PYTHON" - "$TMP_RESPONSE" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    data = json.load(open(path, encoding="utf-8"))
+    texts = []
+    for item in data.get("output", []):
+        for part in item.get("content", []):
+            if part.get("type") == "output_text":
+                text = (part.get("text") or "").strip()
+                if text:
+                    texts.append(text)
+    reply = " ".join(texts).strip()
+    if not reply:
+        raise SystemExit(2)
+    print(reply)
+except Exception as exc:
+    print(str(exc), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  ); then
+    echo "Provider test: ok"
+    echo "Provider: ${AGENTKEY_PROVIDER:-agentkey}"
+    echo "Model: $AGENTKEY_MODEL"
+    echo "Reply: $REPLY_TEXT"
+    exit 0
+  fi
+
+  echo "Provider test: failed (empty or invalid model reply)" >&2
+  echo "Provider: ${AGENTKEY_PROVIDER:-agentkey}" >&2
+  echo "Model: ${AGENTKEY_MODEL:-unknown}" >&2
+  echo "Response:" >&2
+  sed -n '1,20p' "$TMP_RESPONSE" >&2
+  exit 1
+fi
+
+echo "Provider test: failed (HTTP $HTTP_CODE)" >&2
+echo "Provider: ${AGENTKEY_PROVIDER:-agentkey}" >&2
+echo "Model: ${AGENTKEY_MODEL:-unknown}" >&2
+echo "Response:" >&2
+sed -n '1,20p' "$TMP_RESPONSE" >&2
+exit 1

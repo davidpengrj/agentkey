@@ -1,0 +1,25 @@
+#!/usr/bin/env sh
+
+_agentkey_source="${BASH_SOURCE:-$0}"
+case "$_agentkey_source" in
+  */*) _agentkey_root=$(CDPATH= cd -- "$(dirname -- "$_agentkey_source")" && pwd) ;;
+  *) _agentkey_root=$(pwd) ;;
+esac
+
+export CODEX_HOME="$_agentkey_root/agentkey/home/.codex"
+export CODEX_PORTABLE_ROOT="$_agentkey_root/agentkey"
+export PATH="$_agentkey_root:$PATH"
+
+mkdir -p "$CODEX_HOME" "$CODEX_PORTABLE_ROOT/home/.cache"
+
+. "$CODEX_PORTABLE_ROOT/lib/agentkey-env.sh"
+if agentkey_detect_platform; then
+  export PATH="$_agentkey_root:$CODEX_PORTABLE_ROOT/bin/$AGENTKEY_PLATFORM:$PATH"
+  agentkey_load_vault || return 1
+fi
+
+echo "AgentKey activated."
+echo "Run in a project: agent"
+echo "Codex launcher: codex"
+echo "DeepSeek shortcut: codex-deepseek"
+echo "First-run setup: agentkey-setup"

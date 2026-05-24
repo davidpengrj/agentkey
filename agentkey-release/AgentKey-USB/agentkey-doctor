@@ -1,0 +1,190 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+AGENTKEY_DIR="$ROOT_DIR/agentkey"
+CODEX_HOME="$AGENTKEY_DIR/home/.codex"
+CHECK_PROVIDER=0
+CHECK_UNLOCK=0
+FAILS=0
+WARNS=0
+
+usage() {
+  cat <<'EOF'
+AgentKey doctor
+
+Usage:
+  agent doctor
+  agent doctor --unlock
+  agent doctor --provider
+
+Checks runtime files, platform support, permissions, vault presence, portable
+Codex config, local gateway readiness, and common user-data leak risks.
+
+Options:
+  --unlock     Decrypt the vault and list variable names.
+  --provider   Run a real provider request through the local gateway.
+EOF
+}
+
+ok() {
+  printf '[ok] %s\n' "$*"
+}
+
+warn() {
+  WARNS=$(( WARNS + 1 ))
+  printf '[warn] %s\n' "$*"
+}
+
+fail() {
+  FAILS=$(( FAILS + 1 ))
+  printf '[fail] %s\n' "$*"
+}
+
+check_cmd() {
+  _cmd=$1
+  _why=$2
+  if command -v "$_cmd" >/dev/null 2>&1; then
+    ok "$_cmd found"
+  else
+    warn "$_cmd not found: $_why"
+  fi
+}
+
+check_writable_dir() {
+  _dir=$1
+  _label=$2
+  mkdir -p "$_dir" 2>/dev/null || {
+    fail "$_label is not creatable: $_dir"
+    return
+  }
+  _tmp="$_dir/.agentkey-write-test.$$"
+  if : > "$_tmp" 2>/dev/null; then
+    rm -f "$_tmp"
+    ok "$_label writable"
+  else
+    fail "$_label is not writable: $_dir"
+  fi
+}
+
+count_dir() {
+  _dir=$1
+  [ -d "$_dir" ] || {
+    printf '0'
+    return
+  }
+  find "$_dir" -type f 2>/dev/null | wc -l | tr -d ' '
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --provider) CHECK_PROVIDER=1; CHECK_UNLOCK=1 ;;
+    --unlock) CHECK_UNLOCK=1 ;;
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+echo "AgentKey doctor"
+echo "Root: $ROOT_DIR"
+
+if [ -f "$AGENTKEY_DIR/lib/agentkey-env.sh" ]; then
+  . "$AGENTKEY_DIR/lib/agentkey-env.sh"
+  if agentkey_detect_platform >/dev/null 2>&1; then
+    ok "supported platform: $AGENTKEY_PLATFORM"
+  else
+    fail "unsupported platform: $(uname -s) $(uname -m)"
+  fi
+else
+  fail "missing runtime env: $AGENTKEY_DIR/lib/agentkey-env.sh"
+fi
+
+if [ -n "${AGENTKEY_PLATFORM:-}" ]; then
+  [ -x "$AGENTKEY_DIR/bin/$AGENTKEY_PLATFORM/codex" ] && ok "Codex binary present" || fail "Codex binary missing for $AGENTKEY_PLATFORM"
+  [ -x "$AGENTKEY_DIR/bin/$AGENTKEY_PLATFORM/age" ] && ok "age binary present" || fail "age binary missing for $AGENTKEY_PLATFORM"
+fi
+
+check_cmd curl "needed for gateway health checks and provider tests"
+check_cmd tar "needed for profile import/export and updates"
+check_cmd rsync "optional, used for faster safe copies"
+if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
+  ok "Python found"
+else
+  fail "Python 3 not found; provider gateway cannot run"
+fi
+
+check_writable_dir "$ROOT_DIR" "USB root"
+check_writable_dir "$AGENTKEY_DIR/secrets" "secrets directory"
+check_writable_dir "$CODEX_HOME/log" "Codex log directory"
+
+if [ -f "$CODEX_HOME/config.toml" ]; then
+  ok "Codex config present"
+else
+  fail "Codex config missing: $CODEX_HOME/config.toml"
+fi
+
+if AGENTKEY_NO_UNLOCK=1 "$ROOT_DIR/codex" --version >/dev/null 2>&1; then
+  ok "portable Codex runtime starts"
+else
+  fail "portable Codex runtime did not start"
+fi
+
+if [ -f "$AGENTKEY_DIR/secrets/secrets.env.age" ]; then
+  ok "encrypted vault present"
+else
+  warn "encrypted vault missing; run ./start to configure provider credentials"
+fi
+
+LEAKS=$(
+  find "$AGENTKEY_DIR/home/.codex" \
+    -path '*/sessions/*' \
+    -o -path '*/archived_sessions/*' \
+    -o -name 'auth.json' \
+    -o -name 'state_*.sqlite*' \
+    -o -name 'logs_*.sqlite*' \
+    -o -name 'goals_*.sqlite*' \
+    2>/dev/null || true
+)
+if [ -n "$LEAKS" ]; then
+  warn "portable home contains generated session/auth/sqlite state"
+  printf '%s\n' "$LEAKS" | sed -n '1,12p'
+else
+  ok "no obvious session/auth/sqlite state in portable home"
+fi
+
+echo "Skills: $(count_dir "$CODEX_HOME/skills") files"
+echo "Memories: $(count_dir "$CODEX_HOME/memories") files"
+
+if [ "$CHECK_UNLOCK" -eq 1 ]; then
+  if [ -f "$AGENTKEY_DIR/secrets/secrets.env.age" ]; then
+    if "$ROOT_DIR/agentkey-secrets" list >/tmp/agentkey-doctor-secrets.$$ 2>/tmp/agentkey-doctor-secrets.err.$$; then
+      ok "vault decrypts"
+      sed 's/^/  secret var: /' /tmp/agentkey-doctor-secrets.$$
+    else
+      fail "vault did not decrypt"
+      sed -n '1,5p' /tmp/agentkey-doctor-secrets.err.$$
+    fi
+    rm -f /tmp/agentkey-doctor-secrets.$$ /tmp/agentkey-doctor-secrets.err.$$
+  else
+    fail "cannot unlock vault because it does not exist"
+  fi
+fi
+
+if [ "$CHECK_PROVIDER" -eq 1 ]; then
+  if "$ROOT_DIR/agentkey-provider-test"; then
+    ok "provider request succeeded"
+  else
+    fail "provider request failed"
+  fi
+fi
+
+echo "Summary: $FAILS fail, $WARNS warn"
+[ "$FAILS" -eq 0 ]

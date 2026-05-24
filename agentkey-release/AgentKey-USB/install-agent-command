@@ -1,0 +1,59 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+COMMAND_NAME=${1:-agent}
+
+if ! printf '%s' "$COMMAND_NAME" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
+  echo "Invalid command name: $COMMAND_NAME" >&2
+  exit 1
+fi
+
+if [ ! -x "$ROOT_DIR/agent" ]; then
+  echo "agent launcher not found next to installer: $ROOT_DIR" >&2
+  exit 1
+fi
+
+case "$(basename "${SHELL:-zsh}")" in
+  bash) RC_FILE="${HOME}/.bashrc" ;;
+  zsh|"") RC_FILE="${HOME}/.zshrc" ;;
+  *) RC_FILE="${HOME}/.profile" ;;
+esac
+
+quote_sh() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+START="# >>> AgentKey command: $COMMAND_NAME"
+END="# <<< AgentKey command: $COMMAND_NAME"
+TMP_FILE=$(mktemp "${TMPDIR:-/tmp}/agentkey-shellrc.XXXXXX")
+trap 'rm -f "$TMP_FILE"' EXIT INT TERM
+
+[ -f "$RC_FILE" ] || : > "$RC_FILE"
+
+awk -v start="$START" -v end="$END" '
+  $0 == start { skip = 1; next }
+  $0 == end { skip = 0; next }
+  !skip { print }
+' "$RC_FILE" > "$TMP_FILE"
+
+ROOT_Q=$(quote_sh "$ROOT_DIR")
+{
+  printf '\n%s\n' "$START"
+  printf '%s() {\n' "$COMMAND_NAME"
+  printf '  _agentkey_root=%s\n' "$ROOT_Q"
+  printf '  if [ ! -x "$_agentkey_root/agent" ]; then\n'
+  printf '    echo "AgentKey USB not found at $_agentkey_root" >&2\n'
+  printf '    return 1\n'
+  printf '  fi\n'
+  printf '  "$_agentkey_root/agent" "$@"\n'
+  printf '}\n'
+  printf '%s\n' "$END"
+} >> "$TMP_FILE"
+
+mv "$TMP_FILE" "$RC_FILE"
+trap - EXIT INT TERM
+
+echo "Installed command: $COMMAND_NAME"
+echo "Shell config: $RC_FILE"
+echo "Open a new terminal, or run: source $RC_FILE"

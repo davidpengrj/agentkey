@@ -1,0 +1,37 @@
+AgentKey Codex portable bundle
+
+Version:
+- AgentKey USB demo 0.3.3
+- OpenAI Codex CLI 0.133.0
+- GitHub release tag: rust-v0.133.0
+- Source: https://github.com/openai/codex/releases/tag/rust-v0.133.0
+
+Included launchers:
+- /codex       macOS/Linux launcher
+- /activate   optional macOS/Linux PATH activation script
+- /agent       portable agent launcher
+- /agentkey-update  update AgentKey while preserving user data
+- /agentkey-doctor  diagnose runtime, vault, permissions, and provider
+- /agentkey-profile export/import portable agent identity
+- /agentkey-status  summarize portable runtime, vault, profile, and sync state
+- /sync-local-codex bootstrap or refresh skills, memories, MCP, and plugins
+- /agentkey-runtime-fetch download current-platform runtimes for lite packages
+
+Included binaries:
+- bin/darwin-arm64/codex
+- bin/darwin-x64/codex
+- bin/linux-arm64/codex
+- bin/linux-x64/codex
+- bin/darwin-arm64/age
+- bin/darwin-x64/age
+- bin/linux-arm64/age
+- bin/linux-x64/age
+
+Portable data directory:
+- home/.codex
+
+Encrypted secrets:
+- secrets/secrets.env.age
+
+Security note:
+- No local authentication token was copied into this bundle.

@@ -1,0 +1,212 @@
+#!/usr/bin/env sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SRC_CODEX_HOME=${SRC_CODEX_HOME:-"$HOME/.codex"}
+SRC_AGENTS_HOME=${SRC_AGENTS_HOME:-"$HOME/.agents"}
+DST_CODEX_HOME="$ROOT_DIR/agentkey/home/.codex"
+STAMP=$(date +%Y%m%d-%H%M%S)
+BACKUP_DIR="$DST_CODEX_HOME/agentkey-sync-backups/$STAMP"
+INCLUDE_PLUGINS=0
+
+usage() {
+  cat <<'EOF'
+AgentKey local Codex sync
+
+Usage:
+  agent sync
+  agent sync --plugins
+
+Default sync is intentionally small and fast:
+  skills, memories, agents, AGENTS.md, models_cache.json, and MCP/plugin config sections.
+
+Use --plugins when you explicitly want to copy large plugin caches, external skill repos,
+vendor imports, and bundled marketplace cache into the USB.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --plugins|--full)
+      INCLUDE_PLUGINS=1
+      ;;
+    --core)
+      INCLUDE_PLUGINS=0
+      ;;
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+if [ ! -d "$DST_CODEX_HOME" ]; then
+  echo "AgentKey Codex home not found: $DST_CODEX_HOME" >&2
+  exit 1
+fi
+
+if [ ! -d "$SRC_CODEX_HOME" ] && [ ! -d "$SRC_AGENTS_HOME" ]; then
+  echo "No local Codex or agents home found under this user." >&2
+  exit 0
+fi
+
+mkdir -p "$BACKUP_DIR"
+
+copy_dir_merge() {
+  src=$1
+  dst=$2
+  [ -d "$src" ] || return 0
+  mkdir -p "$dst"
+  rsync -a \
+    --exclude '.DS_Store' \
+    --exclude '._*' \
+    --exclude '.tmp' \
+    "$src/" "$dst/"
+}
+
+copy_file() {
+  src=$1
+  dst=$2
+  [ -f "$src" ] || return 0
+  mkdir -p "$(dirname "$dst")"
+  cp "$src" "$dst"
+}
+
+cleanup_usb_artifacts() {
+  find "$DST_CODEX_HOME" -name '._*' -type f -delete 2>/dev/null || true
+}
+
+sanitize_skill_descriptions() {
+  [ -d "$DST_CODEX_HOME/skills" ] || return 0
+  find "$DST_CODEX_HOME/skills" -maxdepth 2 -name SKILL.md -type f | while IFS= read -r skill_file; do
+    tmp_skill=$(mktemp "${TMPDIR:-/tmp}/agentkey-skill.XXXXXX")
+    awk '
+      /^description: / && length($0) > 1000 {
+        print "description: Use for focused domain-specific agent guidance. Full workflow details are in the skill body."
+        next
+      }
+      { print }
+    ' "$skill_file" > "$tmp_skill"
+    if cmp -s "$skill_file" "$tmp_skill"; then
+      rm -f "$tmp_skill"
+    else
+      mv "$tmp_skill" "$skill_file"
+    fi
+  done
+}
+
+echo "Syncing local Codex data into AgentKey."
+echo "Source Codex: ${SRC_CODEX_HOME}"
+echo "Source agents: ${SRC_AGENTS_HOME}"
+echo "Destination: $DST_CODEX_HOME"
+if [ "$INCLUDE_PLUGINS" -eq 1 ]; then
+  echo "Mode: full sync with plugin caches"
+else
+  echo "Mode: core sync. Use agent sync --plugins to copy large plugin caches."
+fi
+
+copy_dir_merge "$SRC_CODEX_HOME/skills" "$DST_CODEX_HOME/skills"
+copy_dir_merge "$SRC_AGENTS_HOME/skills" "$DST_CODEX_HOME/skills"
+copy_dir_merge "$SRC_CODEX_HOME/agents" "$DST_CODEX_HOME/agents"
+copy_dir_merge "$SRC_CODEX_HOME/memories" "$DST_CODEX_HOME/memories"
+
+if [ "$INCLUDE_PLUGINS" -eq 1 ]; then
+  copy_dir_merge "$SRC_CODEX_HOME/plugins" "$DST_CODEX_HOME/plugins"
+  copy_dir_merge "$SRC_CODEX_HOME/external-skill-repos" "$DST_CODEX_HOME/external-skill-repos"
+  copy_dir_merge "$SRC_CODEX_HOME/vendor_imports" "$DST_CODEX_HOME/vendor_imports"
+  copy_dir_merge "$SRC_CODEX_HOME/.tmp/bundled-marketplaces" "$DST_CODEX_HOME/.tmp/bundled-marketplaces"
+fi
+
+copy_file "$SRC_CODEX_HOME/AGENTS.md" "$DST_CODEX_HOME/AGENTS.md"
+copy_file "$SRC_CODEX_HOME/.codex-global-state.json" "$DST_CODEX_HOME/.codex-global-state.json"
+copy_file "$SRC_CODEX_HOME/models_cache.json" "$DST_CODEX_HOME/models_cache.json"
+
+cleanup_usb_artifacts
+sanitize_skill_descriptions
+
+if [ -f "$DST_CODEX_HOME/config.toml" ]; then
+  cp "$DST_CODEX_HOME/config.toml" "$BACKUP_DIR/config.toml"
+fi
+
+LOCAL_CONFIG="$SRC_CODEX_HOME/config.toml"
+USB_CONFIG="$DST_CODEX_HOME/config.toml"
+MANAGED_START="# >>> AgentKey synced local Codex config"
+MANAGED_END="# <<< AgentKey synced local Codex config"
+TMP_CONFIG=$(mktemp "${TMPDIR:-/tmp}/agentkey-config.XXXXXX")
+TMP_SECTIONS=$(mktemp "${TMPDIR:-/tmp}/agentkey-config-sections.XXXXXX")
+trap 'rm -f "$TMP_CONFIG" "$TMP_SECTIONS"' EXIT INT TERM
+
+if [ -f "$LOCAL_CONFIG" ]; then
+  awk '
+    /^\[/ {
+      keep = ($0 == "[features]" ||
+              $0 ~ /^\[plugins\./ ||
+              $0 ~ /^\[mcp_servers\./)
+    }
+    keep { print }
+  ' "$LOCAL_CONFIG" > "$TMP_SECTIONS"
+
+  if [ -s "$TMP_SECTIONS" ]; then
+    if [ -f "$USB_CONFIG" ]; then
+      awk -v start="$MANAGED_START" -v end="$MANAGED_END" '
+        $0 == start { skip = 1; next }
+        $0 == end { skip = 0; next }
+        !skip { print }
+      ' "$USB_CONFIG" > "$TMP_CONFIG"
+    else
+      : > "$TMP_CONFIG"
+    fi
+
+    {
+      cat "$TMP_CONFIG"
+      printf '\n%s\n' "$MANAGED_START"
+      printf '# Synced from %s on %s.\n' "$LOCAL_CONFIG" "$STAMP"
+      printf '# auth.json, sessions, SQLite state, and OAuth tokens are intentionally not copied.\n'
+      cat "$TMP_SECTIONS"
+      printf '%s\n' "$MANAGED_END"
+    } > "$USB_CONFIG"
+  fi
+fi
+
+cat > "$DST_CODEX_HOME/agentkey-sync-manifest.txt" <<EOF
+Last sync: $STAMP
+Source Codex home: $SRC_CODEX_HOME
+Source Agents home: $SRC_AGENTS_HOME
+Mode: $(if [ "$INCLUDE_PLUGINS" -eq 1 ]; then printf 'full with plugin caches'; else printf 'core without plugin caches'; fi)
+
+Copied:
+- Codex skills
+- ~/.agents skills
+- Codex agents
+- Memories
+- AGENTS.md
+- Global UI/state preferences
+- models_cache.json
+- [features], [plugins.*], and [mcp_servers.*] config sections
+
+Copied only with agent sync --plugins:
+- Codex plugins cache
+- External skill repos
+- Vendor imports
+- Bundled marketplace cache
+
+Skipped on purpose:
+- auth.json
+- sessions and archived_sessions
+- SQLite databases
+- logs and temp files
+- per-machine app caches
+EOF
+
+"$ROOT_DIR/agentkey-profile" refresh >/dev/null 2>&1 || true
+
+echo "Sync complete."
+echo "Manifest: $DST_CODEX_HOME/agentkey-sync-manifest.txt"
+echo "Config backup: $BACKUP_DIR/config.toml"
+echo "Portable profile refreshed: $ROOT_DIR/agentkey/profile.toml"
