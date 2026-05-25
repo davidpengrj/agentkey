@@ -1,5 +1,12 @@
 # AgentKey
 
+[![Release](https://img.shields.io/github/v/release/davidpengrj/agentkey?display_name=tag)](https://github.com/davidpengrj/agentkey/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-blue)](#requirements)
+[![Provider](https://img.shields.io/badge/providers-DeepSeek%20%7C%20OpenAI%20compatible-orange)](#provider-support)
+
+![AgentKey social preview](assets/social-preview.png)
+
 **Your personal AI coding agent, on any Mac or Linux machine.**
 
 AgentKey is a portable AI agent environment that lives on a USB drive. Plug it into a computer, open a terminal, run `agent`, and your encrypted provider setup, skills, memories, MCP config, and operating habits come with you.
@@ -34,6 +41,12 @@ It is designed for people who:
 The short pitch:
 
 > Plug in AgentKey. Your agent is back.
+
+## Demo
+
+![AgentKey terminal demo](assets/demo-terminal.gif)
+
+The demo flow is intentionally simple: install AgentKey to a USB drive, run `./start` on a Mac or Linux machine, configure a provider, then use `agent` from any project directory.
 
 ## Advantages
 
@@ -233,6 +246,14 @@ SHA256SUMS               release asset checksums
 
 Runtime binaries are not committed to git because they are large. They are included in GitHub Release assets, and the lite package can fetch runtime binaries during installation.
 
+## Project Docs
+
+- [Roadmap](ROADMAP.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
+- [Launch kit](docs/launch-kit.md)
+- [Demo script](agentkey-release/docs/demo-script.md)
+
 ## Build And Test
 
 Build release archives:
@@ -265,3 +286,7 @@ Near-term roadmap:
 - optional unlock session cache
 - richer MCP/skills management
 - hardware shell/status display experiments
+
+## License
+
+AgentKey is released under the [MIT License](LICENSE).
